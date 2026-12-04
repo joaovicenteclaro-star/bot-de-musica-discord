@@ -5,6 +5,7 @@ import uuid
 import time
 import asyncio
 import logging
+import urllib.parse
 import urllib.request
 from collections import deque
 
@@ -14,8 +15,18 @@ from discord.ext import tasks
 from dotenv import load_dotenv
 import yt_dlp
 
+from spotify_client import SpotifyClient
+
 load_dotenv(override=True)
 TOKEN = os.getenv("DISCORD_TOKEN")
+
+# Cliente da API oficial do Spotify (só metadados; o áudio vem do YouTube)
+try:
+    spotify = SpotifyClient()
+except KeyError:
+    spotify = None
+    print("Aviso: SPOTIFY_CLIENT_ID/SECRET não encontrados no .env; "
+          "links do Spotify usarão só o método antigo.")
 
 PASTA = "musicas"
 os.makedirs(PASTA, exist_ok=True)
@@ -23,6 +34,16 @@ os.makedirs(PASTA, exist_ok=True)
 # Tempo (em segundos) até o bot sair sozinho do canal
 TEMPO_SOZINHO = 60   # ninguém mais no canal de voz
 TEMPO_INATIVO = 300  # nada tocando (5 minutos)
+
+# Máximo de faixas lidas de um álbum/playlist do Spotify
+LIMITE_SPOTIFY = 50
+
+# Máximo de vídeos lidos de uma playlist do YouTube
+LIMITE_YOUTUBE = 50
+
+# Álbuns/playlists com pelo menos esta quantidade de músicas pedem confirmação
+# antes de entrar na fila (use um número alto para quase nunca perguntar)
+CONFIRMAR_A_PARTIR_DE = 2
 
 # Cores dos cartões (embeds)
 COR_PADRAO = discord.Color.from_rgb(88, 101, 242)
@@ -41,6 +62,7 @@ tocando_agora = {}  # guild_id -> faixa que está tocando
 canais_texto = {}   # guild_id -> canal de texto do último comando
 sozinho_desde = {}  # guild_id -> momento em que ficou sozinho
 inativo_desde = {}  # guild_id -> momento em que parou de tocar
+carregando = set()  # guild_ids que estão baixando a próxima faixa
 
 
 # ---------- Utilidades ----------
@@ -105,11 +127,66 @@ def embed_faixa(titulo_embed, faixa, cor=COR_PADRAO, extra=None):
     return e
 
 
+def embed_previa(nomes, limite, nome_lista=None):
+    """Cartão de prévia mostrado antes de adicionar um álbum/playlist."""
+    total = len(nomes)
+    linhas = [f"`{i}.` {curto(n, 60)}" for i, n in enumerate(nomes[:5], start=1)]
+    if total > 5:
+        linhas.append(f"... e mais {total - 5}")
+    descricao = "\n".join(linhas)
+    if nome_lista:
+        descricao = f"**{curto(nome_lista, 60)}**\n\n" + descricao
+    if total >= limite:
+        descricao += f"\n\nVou adicionar só as **primeiras {limite}** (limite por pedido)."
+    e = criar_embed(f"📋 Adicionar {total} músicas?", descricao, COR_AVISO)
+    e.set_footer(text="Confirme em até 60 segundos")
+    return e
+
+
+class ConfirmarPedido(discord.ui.View):
+    """Botões Adicionar/Cancelar. Só quem fez o pedido pode clicar."""
+
+    def __init__(self, autor_id):
+        super().__init__(timeout=60)
+        self.autor_id = autor_id
+        self.confirmado = None  # None = ninguém respondeu a tempo
+
+    async def interaction_check(self, interaction: discord.Interaction):
+        if interaction.user.id != self.autor_id:
+            await interaction.response.send_message(
+                "Só quem fez o pedido pode confirmar ou cancelar.", ephemeral=True
+            )
+            return False
+        return True
+
+    @discord.ui.button(label="Adicionar", style=discord.ButtonStyle.success, emoji="✅")
+    async def adicionar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.confirmado = True
+        await interaction.response.edit_message(
+            embed=criar_embed(
+                "⏳ Adicionando...", "Baixando a primeira música, só um instante."
+            ),
+            view=None,
+        )
+        self.stop()
+
+    @discord.ui.button(label="Cancelar", style=discord.ButtonStyle.danger, emoji="✖️")
+    async def cancelar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.confirmado = False
+        await interaction.response.edit_message(
+            embed=criar_embed("✖️ Pedido cancelado", "Nada foi adicionado à fila.", COR_AVISO),
+            view=None,
+        )
+        self.stop()
+
+
 def limpar_servidor(guild_id):
     """Apaga a fila (e os arquivos temporários) e zera os contadores."""
     fila = get_fila(guild_id)
     for faixa in fila:
-        apagar(faixa["caminho"])
+        # faixas pendentes (do Spotify) ainda não têm arquivo
+        if faixa.get("caminho"):
+            apagar(faixa["caminho"])
     fila.clear()
     tocando_agora.pop(guild_id, None)
     sozinho_desde.pop(guild_id, None)
@@ -148,6 +225,43 @@ def buscar_urls(query: str):
     return []
 
 
+def eh_playlist_youtube(url: str):
+    """True para links de playlist pura do YouTube (youtube.com/playlist?list=...)."""
+    try:
+        u = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    host = (u.hostname or "").lower()
+    return host.endswith("youtube.com") and u.path.rstrip("/") == "/playlist"
+
+
+def listar_playlist_youtube(url: str, limite: int):
+    """Lê só a lista de vídeos da playlist (sem baixar nada).
+    Devolve ([{'titulo', 'url'}, ...], nome_da_playlist)."""
+    opts = {
+        "quiet": True,
+        "extract_flat": True,
+        "skip_download": True,
+        "playlistend": limite,
+        "socket_timeout": 30,
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+
+    itens = []
+    for e in info.get("entries") or []:
+        if not e:
+            continue
+        link = e.get("url") or (
+            f"https://www.youtube.com/watch?v={e['id']}" if e.get("id") else None
+        )
+        titulo = e.get("title") or ""
+        if not link or titulo in ("[Private video]", "[Deleted video]"):
+            continue
+        itens.append({"titulo": titulo or link, "url": link})
+    return itens[:limite], info.get("title")
+
+
 def baixar(query: str):
     """Baixa o áudio e devolve um dicionário com os dados da música.
     Em buscas por nome, tenta até 5 resultados até um funcionar."""
@@ -164,6 +278,8 @@ def baixar(query: str):
         opts = {
             "format": "bestaudio/best",
             "noplaylist": True,
+            "playlist_items": "1",  # segurança: no máximo 1 vídeo por download
+            "socket_timeout": 30,
             "quiet": True,
             "outtmpl": os.path.join(PASTA, f"{nome}.%(ext)s"),
         }
@@ -184,7 +300,8 @@ def baixar(query: str):
 
 
 def spotify_para_busca(url: str):
-    """Lê o título da página pública da faixa e devolve um texto de busca."""
+    """Plano B: lê o título da página pública da faixa e devolve um texto
+    de busca. Só funciona com links de faixa (/track/)."""
     if "/track/" not in url:
         return None
     req = urllib.request.Request(url, headers={
@@ -223,31 +340,68 @@ async def anunciar_faixa(guild_id, faixa):
         pass
 
 
-def tocar_proxima(guild, anunciar=False):
-    """Tira a próxima música da fila e toca."""
-    vc = guild.voice_client
-    fila = get_fila(guild.id)
+async def tocar_proxima(guild, anunciar=False):
+    """Tira a próxima música da fila e toca. Faixas 'pendentes' (de
+    playlists/álbuns do Spotify) só são baixadas na hora de tocar."""
+    gid = guild.id
+    fila = get_fila(gid)
 
-    if vc is None or not vc.is_connected():
+    if gid in carregando:
         return
-    if not fila:
-        tocando_agora.pop(guild.id, None)
-        return
+    carregando.add(gid)
+    try:
+        while True:
+            vc = guild.voice_client
+            if vc is None or not vc.is_connected():
+                return
+            if not fila:
+                tocando_agora.pop(gid, None)
+                return
 
-    faixa = fila.popleft()
-    tocando_agora[guild.id] = faixa
+            faixa = fila.popleft()
 
-    def depois(erro):
-        if erro:
-            print(f"Erro ao tocar: {erro}")
-        apagar(faixa["caminho"])
-        # esta função roda em outra thread, então volta para o loop do bot
-        client.loop.call_soon_threadsafe(tocar_proxima, guild, True)
+            if faixa.get("pendente"):
+                tocando_agora[gid] = faixa
+                try:
+                    dados = await asyncio.to_thread(baixar, faixa["busca"])
+                except Exception as e:
+                    print(f"Erro ao baixar '{faixa['busca']}': {e}")
+                    canal = canais_texto.get(gid)
+                    if canal:
+                        try:
+                            await canal.send(embed=embed_aviso(
+                                f"Não consegui baixar **{curto(faixa['titulo'])}**; pulei."
+                            ))
+                        except discord.HTTPException:
+                            pass
+                    continue  # tenta a próxima da fila
 
-    vc.play(discord.FFmpegPCMAudio(faixa["caminho"], **FFMPEG_OPTS), after=depois)
+                faixa.update(dados)
+                faixa["pendente"] = False
 
-    if anunciar:
-        client.loop.create_task(anunciar_faixa(guild.id, faixa))
+                # o bot pode ter saído do canal durante o download
+                vc = guild.voice_client
+                if vc is None or not vc.is_connected():
+                    apagar(faixa["caminho"])
+                    tocando_agora.pop(gid, None)
+                    return
+
+            tocando_agora[gid] = faixa
+            break
+
+        def depois(erro):
+            if erro:
+                print(f"Erro ao tocar: {erro}")
+            apagar(faixa["caminho"])
+            # roda em outra thread, então volta para o loop do bot
+            asyncio.run_coroutine_threadsafe(tocar_proxima(guild, True), client.loop)
+
+        vc.play(discord.FFmpegPCMAudio(faixa["caminho"], **FFMPEG_OPTS), after=depois)
+
+        if anunciar:
+            await anunciar_faixa(gid, faixa)
+    finally:
+        carregando.discard(gid)
 
 
 async def sair_do_canal(vc, motivo, texto):
@@ -284,8 +438,8 @@ async def vigiar_canais():
         else:
             sozinho_desde.pop(gid, None)
 
-        # 2) nada tocando por muito tempo
-        if vc.is_playing() or vc.is_paused():
+        # 2) nada tocando por muito tempo (baixando a próxima também conta como ativo)
+        if vc.is_playing() or vc.is_paused() or gid in carregando:
             inativo_desde.pop(gid, None)
         else:
             inativo_desde.setdefault(gid, agora)
@@ -307,7 +461,8 @@ async def on_voice_state_update(member, antes, depois):
 
 @client.event
 async def on_ready():
-    await tree.sync()
+    comandos = await tree.sync()
+    print("Comandos sincronizados:", ", ".join(sorted(c.name for c in comandos)))
     await client.change_presence(
         activity=discord.Activity(type=discord.ActivityType.listening, name="/tocar")
     )
@@ -372,7 +527,9 @@ async def tom(interaction: discord.Interaction):
 
 
 @tree.command(name="tocar", description="Toca uma música ou adiciona à fila")
-@app_commands.describe(busca="Nome da música, link do YouTube ou link de faixa do Spotify")
+@app_commands.describe(
+    busca="Nome da música, link do YouTube (vídeo ou playlist) ou link do Spotify"
+)
 async def tocar(interaction: discord.Interaction, busca: str):
     if not interaction.user.voice:
         await interaction.response.send_message(
@@ -381,19 +538,98 @@ async def tocar(interaction: discord.Interaction, busca: str):
         return
 
     await interaction.response.defer()
-    canais_texto[interaction.guild.id] = interaction.channel
+    gid = interaction.guild.id
+    canais_texto[gid] = interaction.channel
 
-    # links do Spotify: descobre o nome da música e busca no YouTube
-    if "open.spotify.com" in busca:
-        busca = await asyncio.to_thread(spotify_para_busca, busca)
-        if busca is None:
+    extras = []     # demais faixas de álbum/playlist: [{"titulo", "busca"}]
+    lista = None    # (títulos de todas as faixas, nome da lista, limite) para a prévia
+    usou_previa = False
+
+    async def responder(embed):
+        """Se houve prévia com botões, a resposta final substitui ela."""
+        if usou_previa:
+            await interaction.edit_original_response(embed=embed, view=None)
+        else:
+            await interaction.followup.send(embed=embed)
+
+    if "open.spotify.com" in busca or busca.startswith("spotify:"):
+        link = busca
+        nomes = []
+        if spotify:
+            print(f"Spotify: lendo {link}")
+            try:
+                nomes = await asyncio.wait_for(
+                    spotify.faixas_do_link(link, limite=LIMITE_SPOTIFY), timeout=45
+                )
+                print(f"Spotify: {len(nomes)} faixa(s) encontradas")
+            except Exception as e:
+                print(f"Erro na API do Spotify: {type(e).__name__}: {e}")
+        if nomes:
+            busca = nomes[0] + " audio"
+            extras = [{"titulo": n, "busca": n + " audio"} for n in nomes[1:]]
+            lista = (nomes, None, LIMITE_SPOTIFY)
+        else:
+            # plano B: método antigo (só funciona com faixas)
+            busca = await asyncio.to_thread(spotify_para_busca, link)
+            if busca is None:
+                await interaction.followup.send(
+                    embed=embed_erro(
+                        "Não consegui ler esse link do Spotify. "
+                        "Confira se o link é de uma faixa, álbum ou de uma playlist "
+                        "sua (ou colaborativa)."
+                    )
+                )
+                return
+
+    elif eh_playlist_youtube(busca):
+        print(f"YouTube: lendo playlist {busca}")
+        try:
+            itens, nome_lista = await asyncio.wait_for(
+                asyncio.to_thread(listar_playlist_youtube, busca, LIMITE_YOUTUBE),
+                timeout=60,
+            )
+        except Exception as e:
+            print(f"Erro ao ler a playlist do YouTube: {type(e).__name__}: {e}")
+            itens, nome_lista = [], None
+        if not itens:
             await interaction.followup.send(
                 embed=embed_erro(
-                    "Não consegui ler esse link do Spotify. "
-                    "Por enquanto só links de **faixa** funcionam."
+                    "Não consegui ler essa playlist do YouTube. "
+                    "Confira se ela é pública."
                 )
             )
             return
+        print(f"YouTube: {len(itens)} vídeo(s) na playlist")
+        busca = itens[0]["url"]
+        extras = [{"titulo": i["titulo"], "busca": i["url"]} for i in itens[1:]]
+        lista = ([i["titulo"] for i in itens], nome_lista, LIMITE_YOUTUBE)
+
+    # álbum/playlist: mostra uma prévia e espera o botão
+    if lista and len(lista[0]) >= CONFIRMAR_A_PARTIR_DE:
+        view = ConfirmarPedido(interaction.user.id)
+        print("Enviando a prévia com botões")
+        await interaction.followup.send(
+            embed=embed_previa(lista[0], lista[2], lista[1]), view=view
+        )
+        usou_previa = True
+        await view.wait()
+        if view.confirmado is None:
+            await interaction.edit_original_response(
+                embed=criar_embed(
+                    "⌛ Pedido expirado",
+                    "Ninguém confirmou a tempo. Nada foi adicionado.",
+                    COR_AVISO,
+                ),
+                view=None,
+            )
+            return
+        if not view.confirmado:
+            return
+
+    # a pessoa pode ter saído do canal de voz enquanto decidia
+    if not interaction.user.voice:
+        await responder(embed_aviso("Você saiu do canal de voz. Entre em um e peça de novo."))
+        return
 
     canal = interaction.user.voice.channel
     vc = interaction.guild.voice_client
@@ -403,32 +639,57 @@ async def tocar(interaction: discord.Interaction, busca: str):
         await vc.move_to(canal)
 
     try:
-        faixa = await asyncio.to_thread(baixar, busca)
+        faixa = await asyncio.wait_for(asyncio.to_thread(baixar, busca), timeout=180)
     except Exception as e:
-        print(f"Erro ao baixar '{busca}': {e}")
-        await interaction.followup.send(
-            embed=embed_erro(
+        print(f"Erro ao baixar '{busca}': {type(e).__name__}: {e}")
+        await responder(
+            embed_erro(
                 "Não consegui achar ou baixar essa música.\n"
                 "Tente digitar o nome da música e do artista."
             )
         )
         return
 
-    faixa["pedido_por"] = interaction.user.display_name
-    faixa["pedido_avatar"] = interaction.user.display_avatar.url
+    pedido_por = interaction.user.display_name
+    pedido_avatar = interaction.user.display_avatar.url
+    lote = uuid.uuid4().hex[:8]  # identifica este pedido (para o /desfazer)
+    faixa["pedido_por"] = pedido_por
+    faixa["pedido_avatar"] = pedido_avatar
+    faixa["lote"] = lote
 
-    fila = get_fila(interaction.guild.id)
-    ocupado = vc.is_playing() or vc.is_paused()
+    fila = get_fila(gid)
+    ocupado = vc.is_playing() or vc.is_paused() or gid in carregando
     fila.append(faixa)
+    posicao = len(fila)
+
+    # demais faixas do álbum/playlist entram como "pendentes":
+    # só serão baixadas quando chegar a vez delas
+    for extra in extras:
+        fila.append({
+            "titulo": extra["titulo"],
+            "busca": extra["busca"],
+            "pendente": True,
+            "caminho": None,
+            "pedido_por": pedido_por,
+            "pedido_avatar": pedido_avatar,
+            "lote": lote,
+        })
 
     if ocupado:
         e = embed_faixa(
-            "➕ Adicionado à fila", faixa, COR_OK, extra=("Posição", f"#{len(fila)}")
+            "➕ Adicionado à fila", faixa, COR_OK, extra=("Posição", f"#{posicao}")
         )
     else:
-        tocar_proxima(interaction.guild)
+        await tocar_proxima(interaction.guild)
         e = embed_faixa("🎶 Tocando agora", faixa)
-    await interaction.followup.send(embed=e)
+
+    if extras:
+        e.add_field(
+            name="Lista",
+            value=f"+{len(extras)} músicas adicionadas à fila\nErrou? Use `/desfazer`",
+            inline=True,
+        )
+    await responder(e)
 
 
 @tree.command(name="fila", description="Mostra a fila de músicas")
@@ -525,6 +786,96 @@ async def parar(interaction: discord.Interaction):
     await vc.disconnect()
     await interaction.response.send_message(
         embed=criar_embed("⏹️ Parado", "Fila limpa e saí do canal de voz.", COR_OK)
+    )
+
+
+@tree.command(name="limpar", description="Limpa a fila (a música atual continua tocando)")
+async def limpar(interaction: discord.Interaction):
+    fila = get_fila(interaction.guild.id)
+    if not fila:
+        await interaction.response.send_message(
+            embed=embed_aviso("A fila já está vazia."), ephemeral=True
+        )
+        return
+
+    total = len(fila)
+    for faixa in fila:
+        if faixa.get("caminho"):
+            apagar(faixa["caminho"])
+    fila.clear()
+    await interaction.response.send_message(
+        embed=criar_embed(
+            "🧹 Fila limpa",
+            f"Removi **{total}** música(s) da fila. A música atual continua tocando.",
+            COR_OK,
+        )
+    )
+
+
+@tree.command(name="remover", description="Remove uma música da fila pela posição")
+@app_commands.describe(posicao="Número da música na /fila")
+async def remover(interaction: discord.Interaction, posicao: int):
+    fila = get_fila(interaction.guild.id)
+    if posicao < 1 or posicao > len(fila):
+        await interaction.response.send_message(
+            embed=embed_aviso(
+                f"Posição inválida. A fila tem {len(fila)} música(s); "
+                "veja os números com `/fila`."
+            ),
+            ephemeral=True,
+        )
+        return
+
+    faixa = fila[posicao - 1]
+    del fila[posicao - 1]
+    if faixa.get("caminho"):
+        apagar(faixa["caminho"])
+    await interaction.response.send_message(
+        embed=criar_embed(
+            "🗑️ Música removida", f"Tirei **{curto(faixa['titulo'])}** da fila.", COR_OK
+        )
+    )
+
+
+@tree.command(
+    name="desfazer",
+    description="Remove da fila o último pedido (música, álbum ou playlist)",
+)
+async def desfazer(interaction: discord.Interaction):
+    gid = interaction.guild.id
+    fila = get_fila(gid)
+    if not fila:
+        await interaction.response.send_message(
+            embed=embed_aviso(
+                "A fila está vazia, não há o que desfazer. "
+                "Se a música que está tocando é a errada, use `/pular`."
+            ),
+            ephemeral=True,
+        )
+        return
+
+    # o último pedido da fila: todas as faixas que vieram juntas (mesmo lote)
+    lote = fila[-1].get("lote")
+    removidas = [f for f in fila if f.get("lote") == lote]
+    restantes = [f for f in fila if f.get("lote") != lote]
+
+    for faixa in removidas:
+        if faixa.get("caminho"):
+            apagar(faixa["caminho"])
+    fila.clear()
+    fila.extend(restantes)
+
+    descricao = f"Removi **{len(removidas)}** música(s) do último pedido."
+
+    # se a que está tocando veio do mesmo pedido, pula também
+    atual = tocando_agora.get(gid)
+    vc = interaction.guild.voice_client
+    if atual and atual.get("lote") == lote and vc and (vc.is_playing() or vc.is_paused()):
+        descricao += " A que estava tocando era do mesmo pedido, então também pulei."
+        vc.stop()  # o 'after' toca a próxima da fila
+
+    await interaction.response.send_message(
+        embed=criar_embed("↩️ Pedido desfeito", descricao, COR_OK)
     )
 
 
